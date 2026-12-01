@@ -1,9 +1,18 @@
+// Backoff waits are asserted, not actually slept.
+jest.mock('n8n-workflow', () => ({ ...jest.requireActual('n8n-workflow'), sleep: jest.fn(async () => undefined) }));
+
+import { sleep } from 'n8n-workflow';
 import { pingenRequest, pingenRawRequest } from '../../services/http.service';
+import { n8nApiError, n8nNetworkError } from '../helpers/nodeApiError';
 
 const CRED = 'pingenOAuth2Api';
 
 // Build a ctx whose authenticated helper is driven by the given jest mock.
 const authCtx = (mock: jest.Mock) => ({ helpers: { httpRequestWithAuthentication: mock } });
+
+const sleepMock = sleep as jest.MockedFunction<typeof sleep>;
+
+beforeEach(() => sleepMock.mockClear());
 
 describe('pingenRequest (authenticated, with retry)', () => {
   it('returns on first success and forwards the credential type', async () => {
@@ -19,6 +28,19 @@ describe('pingenRequest (authenticated, with retry)', () => {
     const req = jest.fn().mockRejectedValue(err);
     await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' }, 2)).rejects.toThrow(/fail/);
     expect(req).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries 5xx NodeApiError thrown by httpRequestWithAuthentication', async () => {
+    const req = jest.fn().mockRejectedValueOnce(n8nApiError(503)).mockResolvedValueOnce('ok');
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' })).resolves.toBe('ok');
+    expect(req).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a 4xx NodeApiError', async () => {
+    const err = n8nApiError(404);
+    const req = jest.fn().mockRejectedValue(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' })).rejects.toBe(err);
+    expect(req).toHaveBeenCalledTimes(1);
   });
 
   it('retries on 429 and honours Retry-After header', async () => {
@@ -58,12 +80,61 @@ describe('pingenRequest (authenticated, with retry)', () => {
     expect(req).toHaveBeenCalledTimes(1);
   });
 
-  it('retries POST on 5xx when Idempotency-Key is attached', async () => {
-    const err = Object.assign(new Error('server'), { response: { status: 503 } });
-    const req = jest.fn().mockRejectedValueOnce(err).mockResolvedValueOnce('ok');
-    const result = await pingenRequest(authCtx(req), CRED, { method: 'POST', url: 'x' });
-    expect(result).toBe('ok');
+  it.each([
+    ['NodeApiError from httpRequestWithAuthentication', () => n8nNetworkError('ECONNRESET')],
+    ['raw system error', () => Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })],
+  ])('retries an idempotent GET after a network failure (%s)', async (_label, makeErr) => {
+    const req = jest.fn().mockRejectedValueOnce(makeErr()).mockResolvedValueOnce('ok');
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' })).resolves.toBe('ok');
     expect(req).toHaveBeenCalledTimes(2);
+    expect(sleepMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['PUT', 'DELETE'])('retries idempotent %s after a network failure', async (method) => {
+    const req = jest.fn().mockRejectedValueOnce(n8nNetworkError('ECONNRESET')).mockResolvedValueOnce('ok');
+    await expect(pingenRequest(authCtx(req), CRED, { method, url: 'x' })).resolves.toBe('ok');
+    expect(req).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up after maxAttempts network failures', async () => {
+    const err = n8nNetworkError('ECONNREFUSED');
+    const req = jest.fn().mockRejectedValue(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' })).rejects.toBe(err);
+    expect(req).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['POST', 'PATCH'])('does NOT retry %s after a network failure (could duplicate a letter)', async (method) => {
+    const err = n8nNetworkError('ECONNRESET');
+    const req = jest.fn().mockRejectedValue(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method, url: 'x' })).rejects.toBe(err);
+    expect(req).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['POST', 'PATCH'])('does NOT retry %s on 5xx (could duplicate a letter)', async (method) => {
+    const err = n8nApiError(504);
+    const req = jest.fn().mockRejectedValue(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method, url: 'x' })).rejects.toBe(err);
+    expect(req).toHaveBeenCalledTimes(1);
+  });
+
+  it('backs off for seconds on 429 when Retry-After is unavailable (NodeApiError)', async () => {
+    const req = jest.fn().mockRejectedValueOnce(n8nApiError(429)).mockResolvedValueOnce('ok');
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'POST', url: 'x' })).resolves.toBe('ok');
+    expect(sleepMock).toHaveBeenCalledTimes(1);
+    expect(sleepMock.mock.calls[0]![0]).toBeGreaterThanOrEqual(1_600);
+  });
+
+  it('honours a Retry-After header larger than the backoff', async () => {
+    const err = Object.assign(new Error('limit'), { response: { status: 429, headers: { 'retry-after': '8' } } });
+    const req = jest.fn().mockRejectedValueOnce(err).mockResolvedValueOnce('ok');
+    await pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' });
+    expect(sleepMock.mock.calls[0]![0]).toBeGreaterThanOrEqual(6_400);
+  });
+
+  it('uses a short backoff for idempotent 5xx retries', async () => {
+    const req = jest.fn().mockRejectedValueOnce(n8nApiError(503)).mockResolvedValueOnce('ok');
+    await pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' });
+    expect(sleepMock.mock.calls[0]![0]).toBeLessThan(1_000);
   });
 
   it('retries PATCH on 429 (always safe)', async () => {
@@ -75,7 +146,7 @@ describe('pingenRequest (authenticated, with retry)', () => {
   });
 
   it('attaches Idempotency-Key on POST and reuses it across retries', async () => {
-    const err = Object.assign(new Error('server'), { response: { status: 503 } });
+    const err = Object.assign(new Error('limit'), { response: { status: 429 } });
     const req = jest.fn().mockRejectedValueOnce(err).mockResolvedValueOnce('ok');
     await pingenRequest(authCtx(req), CRED, { method: 'POST', url: 'x', headers: { 'X-Other': 'preserved' } });
     const call1 = req.mock.calls[0][1] as { headers: Record<string, string> };
@@ -109,6 +180,25 @@ describe('pingenRequest (authenticated, with retry)', () => {
     const req = jest.fn().mockRejectedValue(err);
     await expect(pingenRequest(authCtx(req), CRED, { url: 'x' }, 2)).rejects.toThrow();
     expect(req).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats 404 on a retried DELETE as success (an earlier attempt already deleted it)', async () => {
+    const req = jest.fn().mockRejectedValueOnce(n8nNetworkError('ECONNRESET')).mockRejectedValueOnce(n8nApiError(404));
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'DELETE', url: 'x' })).resolves.toBeUndefined();
+    expect(req).toHaveBeenCalledTimes(2);
+  });
+
+  it('still fails a DELETE that returns 404 on the first attempt', async () => {
+    const err = n8nApiError(404);
+    const req = jest.fn().mockRejectedValue(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'DELETE', url: 'x' })).rejects.toBe(err);
+    expect(req).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not swallow 404 on a retried GET', async () => {
+    const err = n8nApiError(404);
+    const req = jest.fn().mockRejectedValueOnce(n8nApiError(503)).mockRejectedValueOnce(err);
+    await expect(pingenRequest(authCtx(req), CRED, { method: 'GET', url: 'x' })).rejects.toBe(err);
   });
 });
 

@@ -7,7 +7,11 @@ Invoices, reminders, contracts, any PDF — dispatched as real letters across Eu
 ## Requirements
 
 - A [Pingen account](https://pingen.com) (free signup)
-- n8n 1.0+ running on Node.js ≥ 20.19 (n8n 2.38+ requires Node.js 24)
+- n8n 1.85+ running on Node.js ≥ 20.19 (n8n 2.38+ requires Node.js 24)
+
+> **Upgrading from 0.3.x:** version 0.4.0 requires n8n 1.85 or newer. On older n8n the nodes fail to load — stay on `n8n-nodes-pingen2@0.3.0` until you upgrade n8n.
+>
+> **Pingen Trigger users:** the webhook signing secret is now generated automatically, so after updating, **restart n8n** (or deactivate and re-activate every workflow with a Pingen Trigger). This re-registers each webhook with a new key and deletes the old one in Pingen. Until then, incoming events keep being verified with the secret you entered in 0.3.x, so nothing is lost in between; once re-registered, that old secret is no longer used anywhere.
 
 ## Installation
 
@@ -78,7 +82,7 @@ Cron (1st of month)
 ### 3. React to a delivery event in real time
 
 ```
-Pingen Trigger (Event Type: Delivered, with webhook secret)
+Pingen Trigger (Event Type: Delivered)
   → Slack: notify ops channel
 ```
 → [`docs/examples/delivery-webhook-to-slack.json`](./docs/examples/delivery-webhook-to-slack.json)
@@ -141,10 +145,11 @@ One Pingen Trigger node = one event type = one URL. This keeps each branch of yo
 
 The trigger **registers and removes the webhook in Pingen for you** — when you activate the workflow n8n creates the subscription in your organisation, and when you deactivate it n8n deletes it. No manual setup in the Pingen panel.
 
+The webhook's **signing secret is generated automatically** (random, 32 hex chars) when the webhook is registered and kept in the workflow's internal static data — not in a node parameter, so it is not included when you copy or download a workflow from the editor. It is, however, stored unencrypted in the n8n database and included in CLI exports (`n8n export:workflow`), database backups and public-API responses, so treat those as sensitive. Deactivating and re-activating the workflow registers a new webhook with a fresh key. Every incoming request is verified against it (HMAC-SHA256) and rejected with `401` if the signature doesn't match. Webhooks for the same URL created by an older version of this node (with a manually entered secret) are replaced automatically on the next activation.
+
 1. Drag a **Pingen Trigger** onto the canvas. Pick **Environment** and **Organisation** (same as the action node), then an **Event Type** (Issues / Sent / Delivered / Undeliverable). The Webhook URL's path ends in `/issues`, `/sent`, `/delivered` or `/undeliverable` so it is self-documenting.
-2. Generate a strong random string (max 32 chars) and paste it into **Webhook Secret** (e.g. `openssl rand -hex 16`). It is registered as the webhook's signing key and used to verify the HMAC-SHA256 signature on every incoming request.
-3. **Activate the workflow.** n8n registers the webhook in Pingen automatically — nothing to paste in the Pingen panel. (During editing, use **"Listen for test event"** + the Test URL as usual.)
-4. Need more event types? Add another Pingen Trigger and repeat — one per event type you care about.
+2. **Activate the workflow.** n8n registers the webhook in Pingen automatically — nothing to paste in the Pingen panel. (During editing, use **"Listen for test event"** + the Test URL as usual.)
+3. Need more event types? Add another Pingen Trigger and repeat — one per event type you care about.
 
 ### Test URL vs Production URL (how n8n webhooks work)
 

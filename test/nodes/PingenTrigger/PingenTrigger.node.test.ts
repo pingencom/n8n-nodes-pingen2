@@ -1,8 +1,16 @@
-import type { IHookFunctions, ILoadOptionsFunctions, IWebhookFunctions, IWebhookResponseData } from 'n8n-workflow';
+import type {
+  IHookFunctions,
+  ILoadOptionsFunctions,
+  INode,
+  IWebhookFunctions,
+  IWebhookResponseData,
+} from 'n8n-workflow';
+import { NodeApiError, NodeOperationError } from 'n8n-workflow';
 import { createHmac } from 'node:crypto';
 import { PingenTrigger } from '../../../nodes/PingenTrigger/PingenTrigger.node';
 import { WEBHOOK_DELIVERED, WEBHOOK_ISSUES, WEBHOOK_SENT, WEBHOOK_UNDELIVERABLE } from '../../fixtures/webhookFixtures';
 import { createMockCtx } from '../../helpers/mockCtx';
+import { n8nApiError } from '../../helpers/nodeApiError';
 
 const SECRET = 'whsec_live_42';
 const sign = (body: string, secret = SECRET) => createHmac('sha256', secret).update(body).digest('hex');
@@ -12,10 +20,13 @@ type MockOpts = {
   rawBody?: string | Buffer;
   headers?: Record<string, unknown>;
   params?: Record<string, unknown>;
+  // Node static data; defaults to the signing key `create` would have stored.
+  staticData?: Record<string, unknown>;
 };
 
 function mockWebhookCtx(opts: MockOpts = {}): IWebhookFunctions {
-  const params = { eventType: 'delivered', webhookSecret: SECRET, ...opts.params };
+  const params = { eventType: 'delivered', ...opts.params };
+  const staticData = opts.staticData ?? { webhookId: 'wh-1', signingKey: SECRET };
   const rawBody = typeof opts.rawBody === 'string' ? Buffer.from(opts.rawBody, 'utf8') : opts.rawBody;
   return {
     getNodeParameter: jest.fn((name: string, def?: unknown) =>
@@ -23,6 +34,7 @@ function mockWebhookCtx(opts: MockOpts = {}): IWebhookFunctions {
     ),
     getHeaderData: jest.fn(() => opts.headers ?? {}),
     getRequestObject: jest.fn(() => ({ rawBody })),
+    getWorkflowStaticData: jest.fn(() => staticData),
   } as unknown as IWebhookFunctions;
 }
 
@@ -34,7 +46,7 @@ const signedRequest = (fixture: object, eventType: string, overrides: Partial<Mo
   return {
     rawBody: raw,
     headers: { 'content-type': JSON_API, signature: sign(raw), ...overrides.headers },
-    params: { eventType, webhookSecret: SECRET, ...overrides.params },
+    params: { eventType, ...overrides.params },
     ...overrides,
   };
 };
@@ -51,10 +63,14 @@ describe('PingenTrigger.description', () => {
     expect(webhook?.path).toBe('={{$parameter["eventType"]}}');
   });
 
-  it('requires a webhook secret with password masking', () => {
-    const secretProp = node.description.properties.find((p) => p.name === 'webhookSecret');
-    expect(secretProp?.required).toBe(true);
-    expect((secretProp as { typeOptions: { password: boolean } }).typeOptions.password).toBe(true);
+  it('does not show a webhook secret field (it would leak into exported workflows)', () => {
+    const visible = node.description.properties.filter((p) => p.type !== 'hidden').map((p) => p.name);
+    expect(visible).not.toContain('webhookSecret');
+  });
+
+  it('keeps the legacy webhookSecret as a hidden parameter so n8n does not drop it from ≤0.3.x workflows', () => {
+    const legacy = node.description.properties.find((p) => p.name === 'webhookSecret');
+    expect(legacy).toMatchObject({ type: 'hidden', default: '' });
   });
 
   it('lists all four Pingen event types', () => {
@@ -171,13 +187,51 @@ describe('PingenTrigger.webhook() — protocol & security', () => {
     expect(result.webhookResponse).toMatchObject({ status: 401 });
   });
 
-  it('rejects when webhookSecret is empty (prevents accepting unsigned webhooks)', async () => {
+  it.each([
+    ['empty', { webhookId: 'wh-1', signingKey: '' }],
+    ['missing (webhook registered by an older node version)', { webhookId: 'wh-1' }],
+    ['not a string', { webhookId: 'wh-1', signingKey: 42 }],
+  ])('rejects when the stored signing key is %s (prevents accepting unsigned webhooks)', async (_label, staticData) => {
     const result = await run({
       rawBody: raw,
       headers: { 'content-type': JSON_API, signature: sign(raw, '') },
-      params: { webhookSecret: '' },
+      staticData,
     });
     expect(result.webhookResponse).toMatchObject({ status: 401 });
+  });
+
+  describe('legacy webhookSecret fallback (webhook registered by ≤0.3.x, not yet re-registered)', () => {
+    const LEGACY = 'legacy-user-secret';
+
+    it('accepts a request signed with the legacy secret when no key is stored', async () => {
+      const result = await run({
+        rawBody: raw,
+        headers: { 'content-type': JSON_API, signature: sign(raw, LEGACY) },
+        params: { webhookSecret: LEGACY },
+        staticData: {},
+      });
+      expect(result.workflowData).toBeDefined();
+    });
+
+    it('prefers the stored generated key over the legacy secret', async () => {
+      const result = await run({
+        rawBody: raw,
+        headers: { 'content-type': JSON_API, signature: sign(raw, LEGACY) },
+        params: { webhookSecret: LEGACY },
+        staticData: { webhookId: 'wh-1', signingKey: SECRET },
+      });
+      expect(result.webhookResponse).toMatchObject({ status: 401 });
+    });
+
+    it('rejects when neither a stored key nor a legacy secret is present', async () => {
+      const result = await run({
+        rawBody: raw,
+        headers: { 'content-type': JSON_API, signature: sign(raw, '') },
+        params: { webhookSecret: undefined },
+        staticData: {},
+      });
+      expect(result.webhookResponse).toMatchObject({ status: 401 });
+    });
   });
 });
 
@@ -203,7 +257,6 @@ function mockHookCtx(
     environment: 'production',
     organisationId: 'org-1',
     eventType: 'delivered',
-    webhookSecret: 'sec-123',
     ...opts.params,
   };
   const ctx = {
@@ -211,6 +264,7 @@ function mockHookCtx(
       name in params ? params[name as keyof typeof params] : fallback,
     ),
     getNodeWebhookUrl: jest.fn(() => WEBHOOK_URL),
+    getNode: jest.fn(() => ({ name: 'Pingen Trigger', type: 'pingenTrigger', typeVersion: 1 })),
     getWorkflowStaticData: jest.fn(() => staticData),
     helpers: { httpRequestWithAuthentication: authMock },
   } as unknown as IHookFunctions;
@@ -234,31 +288,57 @@ describe('PingenTrigger.description — managed webhook wiring', () => {
 });
 
 describe('PingenTrigger.webhookMethods.checkExists', () => {
-  it('returns true and records the id when a matching webhook exists', async () => {
+  const ours = { id: 'wh-1', attributes: { url: WEBHOOK_URL, event_category: 'delivered' } };
+
+  it('returns true when our stored webhook exists and we hold its signing key', async () => {
     const { ctx, staticData, authMock } = mockHookCtx({
+      staticData: { webhookId: 'wh-1', signingKey: 'k'.repeat(32) },
       responses: [
-        {
-          data: [
-            { id: 'wh-other', attributes: { url: 'https://other', event_category: 'delivered' } },
-            { id: 'wh-1', attributes: { url: WEBHOOK_URL, event_category: 'delivered' } },
-          ],
-        },
+        { data: [{ id: 'wh-other', attributes: { url: 'https://other', event_category: 'delivered' } }, ours] },
       ],
     });
     await expect(hooks.checkExists.call(ctx)).resolves.toBe(true);
-    expect(staticData.webhookId).toBe('wh-1');
+    expect(staticData).toEqual({ webhookId: 'wh-1', signingKey: 'k'.repeat(32) });
+    expect(authMock).toHaveBeenCalledTimes(1);
     expect(authMock.mock.calls[0][1]).toMatchObject({
       method: 'GET',
       url: expect.stringContaining('/organisations/org-1/webhooks'),
     });
   });
 
-  it('returns false when no webhook matches the URL + event category', async () => {
-    const { ctx, staticData } = mockHookCtx({
+  it('replaces a matching webhook whose signing key we do not hold (registered by an older version)', async () => {
+    const { ctx, authMock } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [{ data: [ours] }, {}] });
+    await expect(hooks.checkExists.call(ctx)).resolves.toBe(false);
+    expect(authMock).toHaveBeenCalledTimes(2);
+    expect(authMock.mock.calls[1][1]).toMatchObject({
+      method: 'DELETE',
+      url: expect.stringContaining('/webhooks/wh-1'),
+    });
+  });
+
+  it('removes duplicate/foreign webhooks for this URL that are not the stored one', async () => {
+    const dup = { ...ours, id: 'wh-dup' };
+    const { ctx, authMock } = mockHookCtx({
+      staticData: { webhookId: 'wh-gone', signingKey: 'k'.repeat(32) },
+      responses: [{ data: [ours, dup] }, {}, n8nApiError(404)],
+    });
+    await expect(hooks.checkExists.call(ctx)).resolves.toBe(false);
+    const deleted = authMock.mock.calls.slice(1).map((c) => (c[1] as { url: string }).url);
+    expect(deleted).toEqual([expect.stringContaining('/webhooks/wh-1'), expect.stringContaining('/webhooks/wh-dup')]);
+  });
+
+  it('surfaces a failure to remove a stale webhook', async () => {
+    const { ctx } = mockHookCtx({ responses: [{ data: [ours] }, n8nApiError(500)] });
+    await expect(hooks.checkExists.call(ctx)).rejects.toBeInstanceOf(NodeApiError);
+  });
+
+  it('returns false without deleting anything when no webhook matches the URL + event category', async () => {
+    const { ctx, staticData, authMock } = mockHookCtx({
       responses: [{ data: [{ id: 'wh-x', attributes: { url: WEBHOOK_URL, event_category: 'sent' } }] }],
     });
     await expect(hooks.checkExists.call(ctx)).resolves.toBe(false);
     expect(staticData.webhookId).toBeUndefined();
+    expect(authMock).toHaveBeenCalledTimes(1);
   });
 
   it('handles an empty/absent webhook list', async () => {
@@ -268,30 +348,42 @@ describe('PingenTrigger.webhookMethods.checkExists', () => {
 });
 
 describe('PingenTrigger.webhookMethods.create', () => {
-  it('registers the webhook and stores the returned id', async () => {
+  it('registers the webhook with a generated signing key and stores id + key', async () => {
     const { ctx, staticData, authMock } = mockHookCtx({ responses: [{ data: { id: 'wh-new' } }] });
     await expect(hooks.create.call(ctx)).resolves.toBe(true);
     expect(staticData.webhookId).toBe('wh-new');
+    expect(staticData.signingKey).toMatch(/^[0-9a-f]{32}$/);
     const body = JSON.parse(authMock.mock.calls[0][1].body);
     expect(body.data).toMatchObject({
       type: 'webhooks',
-      attributes: { event_category: 'delivered', url: WEBHOOK_URL, signing_key: 'sec-123' },
+      attributes: { event_category: 'delivered', url: WEBHOOK_URL, signing_key: staticData.signingKey },
     });
     expect(authMock.mock.calls[0][1].method).toBe('POST');
   });
 
-  it('returns false when the API response has no id', async () => {
+  it('generates a different signing key for every registration', async () => {
+    const a = mockHookCtx({ responses: [{ data: { id: 'wh-a' } }] });
+    const b = mockHookCtx({ responses: [{ data: { id: 'wh-b' } }] });
+    await hooks.create.call(a.ctx);
+    await hooks.create.call(b.ctx);
+    expect(a.staticData.signingKey).not.toBe(b.staticData.signingKey);
+  });
+
+  it('returns false and stores nothing when the API response has no id', async () => {
     const { ctx, staticData } = mockHookCtx({ responses: [{ data: {} }] });
     await expect(hooks.create.call(ctx)).resolves.toBe(false);
-    expect(staticData.webhookId).toBeUndefined();
+    expect(staticData).toEqual({});
   });
 });
 
 describe('PingenTrigger.webhookMethods.delete', () => {
-  it('deletes the stored webhook and clears static data', async () => {
-    const { ctx, staticData, authMock } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [{}] });
+  it('deletes the stored webhook and clears id + signing key from static data', async () => {
+    const { ctx, staticData, authMock } = mockHookCtx({
+      staticData: { webhookId: 'wh-1', signingKey: 'k'.repeat(32) },
+      responses: [{}],
+    });
     await expect(hooks.delete.call(ctx)).resolves.toBe(true);
-    expect(staticData.webhookId).toBeUndefined();
+    expect(staticData).toEqual({});
     expect(authMock.mock.calls[0][1]).toMatchObject({
       method: 'DELETE',
       url: expect.stringContaining('/webhooks/wh-1'),
@@ -311,10 +403,34 @@ describe('PingenTrigger.webhookMethods.delete', () => {
     expect(staticData.webhookId).toBeUndefined();
   });
 
-  it('rethrows non-404 errors', async () => {
+  it('treats a 404 NodeApiError from httpRequestWithAuthentication as already-deleted', async () => {
+    const { ctx, staticData } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [n8nApiError(404)] });
+    await expect(hooks.delete.call(ctx)).resolves.toBe(true);
+    expect(staticData.webhookId).toBeUndefined();
+  });
+
+  it('rethrows non-404 NodeApiError unchanged and keeps the webhook id and key', async () => {
+    const err = n8nApiError(500);
+    const { ctx, staticData } = mockHookCtx({
+      staticData: { webhookId: 'wh-1', signingKey: 'k'.repeat(32) },
+      responses: [err, err, err],
+    });
+    await expect(hooks.delete.call(ctx)).rejects.toBe(err);
+    expect(staticData).toEqual({ webhookId: 'wh-1', signingKey: 'k'.repeat(32) });
+  });
+
+  it('wraps non-404 errors in NodeApiError', async () => {
     const err = Object.assign(new Error('boom'), { response: { status: 500 } });
-    const { ctx } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [err] });
-    await expect(hooks.delete.call(ctx)).rejects.toThrow(/boom/);
+    const { ctx, staticData } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [err] });
+    await expect(hooks.delete.call(ctx)).rejects.toBeInstanceOf(NodeApiError);
+    expect(staticData.webhookId).toBe('wh-1');
+  });
+
+  it('passes through errors that already are n8n node errors', async () => {
+    const node = { name: 'Pingen Trigger', type: 'pingenTrigger', typeVersion: 1 } as INode;
+    const nodeErr = new NodeOperationError(node, 'already wrapped');
+    const { ctx } = mockHookCtx({ staticData: { webhookId: 'wh-1' }, responses: [nodeErr] });
+    await expect(hooks.delete.call(ctx)).rejects.toBe(nodeErr);
   });
 });
 

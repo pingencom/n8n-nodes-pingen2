@@ -62,11 +62,15 @@ See the README for the user-facing architecture overview.
 
 Releases are automated from git tags:
 
-1. Bump version in your head (semver), e.g. `1.2.3`.
-2. Create a GitHub Release with tag `1.2.3` (or `v1.2.3`).
-3. CI validates the tag format, runs `npm run check` + `npm run build`, and publishes to npm with provenance.
+1. Bump the version in a PR: `npm version 1.2.3 --no-git-tag-version` (updates `package.json` and `package-lock.json`), and merge it.
+2. Create a GitHub Release with tag `v1.2.3` (or `1.2.3`) pointing at that merged commit.
+3. CI checks that the tag matches `package.json` (and fails if it doesn't), runs format check, lint, tests and build, and publishes to npm with provenance.
 
-Requires `NPM_TOKEN` set in the GitHub repo secrets.
+The version is never patched in CI: n8n's verification compares the repo's `package.json` at the release tag with the version published on npm, so they must match.
+
+Publishing uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers) (GitHub OIDC), so no `NPM_TOKEN` secret is needed. The package's Trusted Publisher on npmjs.com must point at this repository and `.github/workflows/release.yml`.
+
+Tags with a prerelease suffix (e.g. `v1.2.3-rc.1`) are published under the `next` dist-tag instead of `latest`.
 
 ## Code style
 

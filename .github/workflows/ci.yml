@@ -34,3 +34,9 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: n8n community package scan
+        if: matrix.node-version == 24
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: npm run scan

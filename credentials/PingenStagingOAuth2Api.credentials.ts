@@ -8,7 +8,7 @@ export class PingenStagingOAuth2Api implements ICredentialType {
   extends = ['oAuth2Api'];
   displayName = 'Pingen Staging OAuth2 API';
   documentationUrl = 'https://api.pingen.com/documentation';
-  icon = 'file:../nodes/Pingen/pingen.svg' as const;
+  icon = { light: 'file:../nodes/Pingen/pingen.svg', dark: 'file:../nodes/Pingen/pingen.svg' } as const;
 
   properties: INodeProperties[] = [
     {
