@@ -3,8 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "eventType": "delivered",
-        "webhookSecret": "={{ $env.PINGEN_WEBHOOK_DELIVERED_SECRET }}"
+        "eventType": "delivered"
       },
       "id": "pingen-trigger",
       "name": "Pingen: Delivered",

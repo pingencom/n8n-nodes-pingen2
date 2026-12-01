@@ -2,6 +2,7 @@ import type { ILoadOptionsFunctions } from 'n8n-workflow';
 import { NodeApiError, NodeOperationError } from 'n8n-workflow';
 import { Pingen } from '../../../nodes/Pingen/Pingen.node';
 import { createMockCtx, mockJsonApiSingle } from '../../helpers/mockCtx';
+import { n8nApiError } from '../../helpers/nodeApiError';
 
 const node = new Pingen();
 
@@ -66,6 +67,11 @@ describe('Pingen.execute() dispatch', () => {
           response: { status: 404, data: '{"errors":[{"detail":"not found"}]}' },
         }),
         { statusCode: 404, error: '[404] not found' },
+      ],
+      [
+        'NodeApiError from httpRequestWithAuthentication (status from httpCode, body from context.data)',
+        n8nApiError(404, { errors: [{ detail: 'letter not found' }] }),
+        { statusCode: 404, error: '[404] letter not found' },
       ],
       [
         'error.body.error.message',

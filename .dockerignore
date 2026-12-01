@@ -1,0 +1,10 @@
+# Keep the build context small; the builder stage runs `npm ci` itself.
+node_modules
+dist
+coverage
+.git
+.github
+.idea
+.claude
+*.pdf
+docker-compose*.yml

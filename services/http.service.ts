@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { sleep } from 'n8n-workflow';
 import type { IHttpRequestOptions } from 'n8n-workflow';
 import type { RetryableError } from '../types';
+import { getHttpStatus, isNetworkError } from '../errors';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -11,6 +12,9 @@ const MUTATION_METHODS = new Set<HttpMethod>(['POST', 'PATCH']);
 const MAX_RETRY_AFTER_MS = 10_000;
 // Base for exponential backoff; attempt N waits BASE * 2^N ms (+jitter).
 const BASE_BACKOFF_MS = 250;
+// 429 backoff base. Authenticated calls fail with NodeApiError, which drops response headers, so
+// Retry-After is usually unavailable; sub-second retries would just burn more of the rate limit.
+const RATE_LIMIT_BACKOFF_MS = 2_000;
 
 type Sender = (options: IHttpRequestOptions) => Promise<unknown>;
 
@@ -46,23 +50,26 @@ export async function pingenRawRequest(ctx: RawRequestCtx, options: object, maxA
 }
 
 // Retry policy:
-//   429 — always safe (server rejected before processing); honours Retry-After.
-//   5xx — safe only if method is idempotent OR we attached an Idempotency-Key.
-//   Same Idempotency-Key is reused across all attempts of a logical request so Pingen
-//   can deduplicate. Without it, retrying a POST could create a second letter.
+//   429 — always safe (server rejected before processing); honours Retry-After when present.
+//   5xx and network failures (ECONNRESET, ETIMEDOUT, …) — only for idempotent methods
+//         (GET/PUT/DELETE). POST/PATCH are NOT retried: a gateway timeout or dropped connection
+//         can happen after Pingen already created/sent the letter, and a retry would duplicate a
+//         billable letter unless the API deduplicates by Idempotency-Key.
+//   Mutations still carry one Idempotency-Key reused across all attempts (429 retries included),
+//   so a server that supports it can deduplicate.
+//   A 404 on a *retried* DELETE means an earlier attempt already deleted the resource (its response
+//   was lost to a network error/5xx), so it resolves as success (`undefined`) instead of failing.
 async function runWithRetry(send: Sender, options: object, maxAttempts: number): Promise<unknown> {
   const method = ((options as { method?: string }).method ?? 'GET').toUpperCase() as HttpMethod;
-  const isIdempotent = IDEMPOTENT_METHODS.has(method);
   const isMutation = MUTATION_METHODS.has(method);
   const finalOptions = isMutation ? withHeader(options, 'Idempotency-Key', randomUUID()) : options;
-  return attemptRequest(send, finalOptions, isIdempotent, isMutation, 0, maxAttempts);
+  return attemptRequest(send, finalOptions, method, 0, maxAttempts);
 }
 
 async function attemptRequest(
   send: Sender,
   options: object,
-  isIdempotent: boolean,
-  isMutation: boolean,
+  method: HttpMethod,
   attempt: number,
   maxAttempts: number,
 ): Promise<unknown> {
@@ -70,15 +77,20 @@ async function attemptRequest(
     return await send(options as IHttpRequestOptions);
   } catch (err) {
     const e = err as RetryableError;
-    const status = e.response?.status ?? 0;
-    const retryable = status === 429 || (status >= 500 && (isIdempotent || isMutation));
+    const status = getHttpStatus(err) ?? 0;
+    if (method === 'DELETE' && attempt > 0 && status === 404) {
+      return undefined;
+    }
+    const isIdempotent = IDEMPOTENT_METHODS.has(method);
+    const retryable = status === 429 || (isIdempotent && (status >= 500 || isNetworkError(err)));
     if (!retryable || attempt === maxAttempts - 1) {
       throw err;
     }
-    const base = Math.max(extractRetryAfterMs(e), BASE_BACKOFF_MS * 2 ** attempt);
+    const backoffBase = status === 429 ? RATE_LIMIT_BACKOFF_MS : BASE_BACKOFF_MS;
+    const base = Math.max(extractRetryAfterMs(e), backoffBase * 2 ** attempt);
     const waitMs = Math.round(base * (0.8 + Math.random() * 0.4));
     await sleep(waitMs);
-    return attemptRequest(send, options, isIdempotent, isMutation, attempt + 1, maxAttempts);
+    return attemptRequest(send, options, method, attempt + 1, maxAttempts);
   }
 }
 
@@ -87,6 +99,9 @@ function withHeader(options: object, name: string, value: string): object {
   return { ...options, headers: { ...(base.headers ?? {}), [name]: value } };
 }
 
+// Only raw axios-style errors keep response headers; NodeApiError (authenticated requests) does
+// not, in which case this returns 0 and the exponential backoff applies. Not worked around with
+// `ignoreHttpStatusErrors`, because n8n's OAuth2 token refresh relies on the 401 being thrown.
 function extractRetryAfterMs(e: RetryableError): number {
   const v = e.response?.headers?.['retry-after'];
   if (typeof v !== 'string') {

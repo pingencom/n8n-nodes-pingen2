@@ -6,14 +6,14 @@ import {
   INodePropertyOptions,
   INodeType,
   INodeTypeDescription,
-  NodeApiError,
+  NodeConnectionTypes,
   NodeOperationError,
 } from 'n8n-workflow';
-import type { INodeProperties, JsonObject } from 'n8n-workflow';
+import type { INodeProperties } from 'n8n-workflow';
 import { getApiUrl, normalizeEnvironment } from '../../utils/constants';
 import { credentialNameForEnvironment } from '../../services/auth.service';
 import { loadOrganisationOptions } from '../../services/organisations.service';
-import { extractErrorMessage } from '../../errors';
+import { extractErrorMessage, getHttpStatus, toNodeError } from '../../errors';
 import type { OperationHandler } from '../../types';
 
 import { letterOperations, letterFields, letterHandlers } from './actions/letter';
@@ -82,7 +82,7 @@ export class Pingen implements INodeType {
   description: INodeTypeDescription = {
     displayName: 'Pingen',
     name: 'pingen',
-    icon: 'file:pingen.svg',
+    icon: { light: 'file:pingen.svg', dark: 'file:pingen.svg' },
     group: ['transform'],
     version: 1,
     usableAsTool: true,
@@ -94,8 +94,8 @@ export class Pingen implements INodeType {
       categories: ['Communication'],
       subcategories: { Communication: ['Postal Mail'] },
     },
-    inputs: ['main'],
-    outputs: ['main'],
+    inputs: [NodeConnectionTypes.Main],
+    outputs: [NodeConnectionTypes.Main],
     credentials: [
       {
         name: 'pingenOAuth2Api',
@@ -215,24 +215,11 @@ export class Pingen implements INodeType {
       } catch (error) {
         if (this.continueOnFail()) {
           const message = extractErrorMessage(error);
-          const statusCode = (error as { response?: { status?: number } }).response?.status;
+          const statusCode = getHttpStatus(error);
           results.push({ json: { error: message, statusCode }, pairedItem: { item: i } });
           continue;
         }
-        if (error instanceof NodeOperationError || error instanceof NodeApiError) {
-          throw error;
-        }
-        // HTTP failures carry a `.response` (non-2xx) or a transport `.code` (e.g. ECONNRESET);
-        // wrap those in NodeApiError so the n8n UI keeps the full response context. Everything
-        // else is a user-input/validation error thrown by the handlers — surface it as a
-        // NodeOperationError, since NodeApiError would mislabel it as a service fault.
-        const isHttpError =
-          (error as { response?: unknown }).response !== undefined ||
-          typeof (error as { code?: unknown }).code === 'string';
-        if (isHttpError) {
-          throw new NodeApiError(this.getNode(), error as JsonObject, { itemIndex: i });
-        }
-        throw new NodeOperationError(this.getNode(), error as Error, { itemIndex: i });
+        throw toNodeError(this.getNode(), error, i);
       }
     }
 

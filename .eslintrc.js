@@ -31,6 +31,10 @@ module.exports = {
     {
       files: ['nodes/**/*.ts'],
       extends: ['plugin:n8n-nodes-base/nodes'],
+      rules: {
+        'n8n-nodes-base/node-class-description-inputs-wrong-regular-node': 'off',
+        'n8n-nodes-base/node-class-description-outputs-wrong': 'off',
+      },
     },
   ],
   ignorePatterns: ['dist/', 'node_modules/', 'gulpfile.js', 'test/', 'coverage/'],

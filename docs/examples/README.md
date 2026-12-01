@@ -14,5 +14,5 @@ Before importing, make sure you have:
 
 - A **Pingen API** credential configured in n8n (see the main [README](../../README.md))
 - An `PINGEN_ORG_ID` environment variable set on your n8n instance (the action examples reference it via `$env.PINGEN_ORG_ID` for portability)
-- For the webhook example: a `PINGEN_WEBHOOK_DELIVERED_SECRET` env var holding the secret you configure for the **Delivered** webhook in Pingen. One Pingen Trigger node = one event type = one URL + secret; for other events (Issues / Sent / Undeliverable) add another trigger.
+- For the webhook example: nothing extra — activating the workflow registers the **Delivered** webhook in Pingen and generates its signing secret automatically. One Pingen Trigger node = one event type = one URL; for other events (Issues / Sent / Undeliverable) add another trigger.
 - Any other credentials required by non-Pingen nodes (Stripe, Postgres, Slack, etc.)
